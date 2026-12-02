@@ -1,8 +1,6 @@
 import { normalizeKey, slugify } from "../noteRefs.ts";
 import { parseFrontmatter, splitMarkdown } from "./noteParser.ts";
 
-type ComposeNote = object;
-
 interface ComposeValues {
   title: string;
   parentRef?: string | null;
@@ -12,7 +10,7 @@ interface NoteParent {
   basename: string;
 }
 
-export function composeRaw(_note: ComposeNote, body: string, values: ComposeValues): string {
+export function composeRaw(body: string, values: ComposeValues): string {
   const lines = [
     `title: "${escapeYaml(values.title)}"`,
     values.parentRef ? `parent: "${escapeYaml(values.parentRef)}"` : "parent: null"
@@ -89,7 +87,7 @@ export function cleanTitleText(text: string, fallback: string): string {
   return title || fallback;
 }
 
-export function bodyFromText(text: string, _title: string): string {
+export function bodyFromText(text: string): string {
   const parsed = splitMarkdown(text);
   const body = (parsed.hasFrontmatter ? parsed.body : text).trim();
   return body ? `${body}\n` : "";

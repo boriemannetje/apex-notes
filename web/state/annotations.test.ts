@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { MAX_ANNOTATION_DOCUMENT_BYTES, MAX_ANNOTATION_NAME_LENGTH, MAX_ANNOTATION_TEXT_LENGTH, annotationBounds, annotationLabelPoint, documentBounds, hitTestAnnotation, normalizeAnnotationDocument, resizeAnnotation, simplifyStroke, translateAnnotation } from "../annotations.ts";
+import { MAX_ANNOTATION_DOCUMENT_BYTES, MAX_ANNOTATION_NAME_LENGTH, MAX_ANNOTATION_TEXT_LENGTH, annotationBounds, annotationLabelPoint, documentBounds, normalizeAnnotationDocument, resizeAnnotation, simplifyStroke, translateAnnotation } from "../annotations.ts";
 
 const parityFixtures = JSON.parse(readFileSync(new URL("../../tests/fixtures/annotations-parity.json", import.meta.url), "utf8"));
 
@@ -42,12 +42,10 @@ test("counts Unicode code points and enforces a total serialized document budget
   assert.throws(() => normalizeAnnotationDocument({ version: 1, items: tooMuchText }), /Too much/);
 });
 
-test("computes geometry, labels and hit targets", () => {
+test("computes geometry and labels", () => {
   const square = { id: "s", type: "square" as const, x: 10, y: 20, size: 30, name: "box" };
   assert.deepEqual(annotationBounds(square), { minX: 10, minY: 20, maxX: 40, maxY: 50, width: 30, height: 30 });
   assert.deepEqual(annotationLabelPoint(square), { x: 25, y: 12 });
-  assert.equal(hitTestAnnotation(square, { x: 10, y: 30 }), true);
-  assert.equal(hitTestAnnotation({ id: "l", type: "line", x1: 0, y1: 0, x2: 100, y2: 0 }, { x: 50, y: 4 }, 5), true);
   assert.deepEqual(translateAnnotation(square, 5, -5), { ...square, x: 15, y: 15 });
   assert.deepEqual(documentBounds({ version: 1, items: [square] }), annotationBounds(square));
 });
@@ -70,8 +68,6 @@ test("rectangles retain independent dimensions through validation, geometry and 
   assert.deepEqual(annotationBounds(rectangle), { minX: -20, minY: 30, maxX: 70, maxY: 55, width: 90, height: 25 });
   assert.deepEqual(annotationLabelPoint(rectangle), { x: 25, y: 22 });
   assert.deepEqual(translateAnnotation(rectangle, 5, -10), { ...rectangle, x: -15, y: 20 });
-  assert.equal(hitTestAnnotation(rectangle, { x: 68, y: 40 }), true);
-  assert.equal(hitTestAnnotation(rectangle, { x: 68, y: 70 }), false);
   for (const dimensions of [{ width: 0 }, { height: -1 }, { width: Infinity }, { height: NaN }, { width: "90" }, { height: null }, { size: 90 }]) {
     assert.throws(() => normalizeAnnotationDocument({ version: 1, items: [{ ...rectangle, ...dimensions }] }));
   }

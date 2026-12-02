@@ -85,11 +85,8 @@ interface WeightedReference {
 interface ValidateGraphInput {
   V: Map<string, GraphVertex>;
   parents: Map<string, string | null>;
-  children: Map<string, string[]>;
   E_tree: TreeEdge[];
   missingParentIssues?: GraphIssue[];
-  duplicateAliases?: Map<string, string[]>;
-  derivedLevels?: Map<string, number>;
 }
 
 export interface GraphIndex {
@@ -102,18 +99,11 @@ export interface GraphIndex {
   refsIn: Map<string, Map<string, number>>;
   byPath: Map<string, GraphVertex>;
   aliases: Map<string, string>;
-  aliasBuckets: Map<string, string[]>;
   duplicateAliases: Map<string, string[]>;
   roots: string[];
   derivedLevels: Map<string, number>;
   validation: GraphIssue[];
-  issues: GraphIssue[];
   resolvePath: (value: unknown) => string | null;
-  resolveNote: (value: unknown) => GraphVertex | null;
-  getParent: (path: string) => GraphVertex | null;
-  getChildren: (path: string) => GraphVertex[];
-  getRefsOut: (path: string) => Map<string, number>;
-  getRefsIn: (path: string) => Map<string, number>;
 }
 
 const NULLISH_PARENT_REFS = new Set(["", "null", "undefined", "~"]);
@@ -228,7 +218,7 @@ export function createGraphIndex(
     });
   }
 
-  const derivedLevels = deriveLevels(V, parents, children);
+  const derivedLevels = deriveLevels(V, children);
   for (const [path, level] of derivedLevels) {
     const vertex = V.get(path);
     vertex.derivedLevel = level;
@@ -238,11 +228,8 @@ export function createGraphIndex(
   const validation = validateGraph({
     V,
     parents,
-    children,
     E_tree,
-    missingParentIssues,
-    duplicateAliases,
-    derivedLevels
+    missingParentIssues
   });
 
   const roots = getRootPaths(V);
@@ -257,30 +244,11 @@ export function createGraphIndex(
     refsIn,
     byPath,
     aliases: aliasToPath,
-    aliasBuckets,
     duplicateAliases,
     roots,
     derivedLevels,
     validation,
-    issues: validation,
-    resolvePath,
-    resolveNote(value: unknown) {
-      const path = resolvePath(value);
-      return path ? V.get(path) || null : null;
-    },
-    getParent(path: string) {
-      const parentPath = parents.get(path);
-      return parentPath ? V.get(parentPath) || null : null;
-    },
-    getChildren(path: string) {
-      return (children.get(path) || []).map((childPath) => V.get(childPath)).filter(Boolean);
-    },
-    getRefsOut(path: string) {
-      return refsOut.get(path) || new Map();
-    },
-    getRefsIn(path: string) {
-      return refsIn.get(path) || new Map();
-    }
+    resolvePath
   };
 }
 
@@ -308,7 +276,6 @@ export function resolveNotePath(
 
 export function deriveLevels(
   V: Map<string, GraphVertex>,
-  parents: Map<string, string | null>,
   children: Map<string, string[]>
 ): Map<string, number> {
   const levels = new Map<string, number>();
@@ -331,10 +298,8 @@ export function deriveLevels(
 export function validateGraph({
   V,
   parents,
-  children,
   E_tree,
-  missingParentIssues = [],
-  derivedLevels = new Map()
+  missingParentIssues = []
 }: ValidateGraphInput): GraphIssue[] {
   const issues: GraphIssue[] = [];
 

@@ -93,7 +93,7 @@ function getEndpointPath(edge, primaryKey, objectKey, pathKey) {
   return typeof pathValue === "string" ? pathValue : null;
 }
 
-function undirectedPairKey(a, b) {
+export function undirectedPairKey(a, b) {
   return a < b ? `${a}::${b}` : `${b}::${a}`;
 }
 
