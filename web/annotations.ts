@@ -16,7 +16,6 @@ export type StrokeAnnotation = { id: string; type: "stroke"; points: Point[] };
 export type TextAnnotation = { id: string; type: "text"; x: number; y: number; text: string };
 export type Annotation = LineAnnotation | SquareAnnotation | RectangleAnnotation | CircleAnnotation | StrokeAnnotation | TextAnnotation;
 export type AnnotationDocument = { version: 1; items: Annotation[] };
-export type AnnotationTool = "select" | "pen" | "line" | "rectangle" | "circle" | "text";
 
 export const emptyAnnotationDocument = (): AnnotationDocument => ({ version: ANNOTATION_VERSION, items: [] });
 
@@ -205,21 +204,6 @@ export function simplifyStroke(points: Point[], tolerance = 1.5): Point[] {
 }
 
 const distanceSq = (a: Point, b: Point) => (a.x - b.x) ** 2 + (a.y - b.y) ** 2;
-
-export function hitTestAnnotation(item: Annotation, point: Point, tolerance = 8): boolean {
-  if (item.type === "line") return distanceToSegment(point, { x: item.x1, y: item.y1 }, { x: item.x2, y: item.y2 }) <= tolerance;
-  if (item.type === "stroke") return item.points.some((current, index) => index > 0 && distanceToSegment(point, item.points[index - 1], current) <= tolerance);
-  if (item.type === "circle") return Math.abs(Math.hypot(point.x - item.cx, point.y - item.cy) - item.radius) <= tolerance;
-  const itemBounds = annotationBounds(item);
-  return point.x >= itemBounds.minX - tolerance && point.x <= itemBounds.maxX + tolerance && point.y >= itemBounds.minY - tolerance && point.y <= itemBounds.maxY + tolerance;
-}
-
-function distanceToSegment(point: Point, start: Point, end: Point) {
-  const lengthSq = distanceSq(start, end);
-  if (!lengthSq) return Math.sqrt(distanceSq(point, start));
-  const t = Math.max(0, Math.min(1, ((point.x - start.x) * (end.x - start.x) + (point.y - start.y) * (end.y - start.y)) / lengthSq));
-  return Math.hypot(point.x - (start.x + t * (end.x - start.x)), point.y - (start.y + t * (end.y - start.y)));
-}
 
 export function annotationLabelPoint(item: LineAnnotation | SquareAnnotation | RectangleAnnotation | CircleAnnotation) {
   if (item.type === "line") return { x: (item.x1 + item.x2) / 2, y: (item.y1 + item.y2) / 2 - 8 };

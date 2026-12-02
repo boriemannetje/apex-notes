@@ -1,3 +1,5 @@
+import { normalizeNoteList, normalizeSearchText, positiveInteger } from "./searchIndex.ts";
+
 const DEFAULT_RESULT_LIMIT = 12;
 
 type SearchNote = {
@@ -117,11 +119,6 @@ function normalizeNotes(notes: SearchNoteCollection | null | undefined): Normali
   return normalized;
 }
 
-function normalizeNoteList(notes: SearchNoteCollection | null | undefined): SearchNote[] {
-  if (!notes) return [];
-  return Array.isArray(notes) ? notes : [...notes];
-}
-
 function formatResult(item: ResultCandidate, score: number): SearchResultItem {
   const path = getCandidatePath(item);
   const title = getCandidateTitle(item, path);
@@ -223,20 +220,8 @@ function isNormalizedNote(item: ResultCandidate): item is NormalizedNote {
   return Object.prototype.hasOwnProperty.call(item, "note");
 }
 
-function normalizeSearchText(value: unknown): string {
-  return String(value || "")
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase();
-}
-
 function compact(value: unknown): string {
   return normalizeSearchText(value).replace(/[^a-z0-9]+/g, "");
-}
-
-function positiveInteger(value: unknown, fallback: number): number {
-  const number = Math.floor(Number(value));
-  return Number.isFinite(number) && number > 0 ? number : fallback;
 }
 
 function compareBrowseResults(a: NormalizedNote, b: NormalizedNote): number {

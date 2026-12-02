@@ -35,15 +35,6 @@ export function resolveStoredPosition(path, stored, autoPositions, options = {})
   return roundPosition({ x, y }, settings.precision);
 }
 
-export function resolveStoredPositions(storedPositions, autoPositions, options = {}) {
-  const resolved = {};
-  for (const [path, stored] of positionEntries(storedPositions)) {
-    const position = resolveStoredPosition(path, stored, autoPositions, options);
-    if (position) resolved[path] = position;
-  }
-  return resolved;
-}
-
 export function createAbsolutePositionPatch(paths, currentPositions, options = {}) {
   const settings = normalizeOptions(options);
   const patch = {};

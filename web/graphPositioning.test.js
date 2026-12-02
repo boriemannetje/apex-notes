@@ -5,8 +5,7 @@ import {
   createAbsolutePositionPatch,
   findChildPosition,
   findLooseGridPositions,
-  resolveStoredPosition,
-  resolveStoredPositions
+  resolveStoredPosition
 } from "./graphPositioning.ts";
 
 test("resolves legacy dx dy positions against auto positions", () => {
@@ -19,8 +18,9 @@ test("resolves legacy dx dy positions against auto positions", () => {
     x: 184,
     y: 164
   });
-  assert.deepEqual(resolveStoredPositions({ "root.md": { dx: 10 } }, autoPositions), {
-    "root.md": { x: 130, y: 40 }
+  assert.deepEqual(resolveStoredPosition("root.md", { dx: 10 }, autoPositions), {
+    x: 130,
+    y: 40
   });
 });
 

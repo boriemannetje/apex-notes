@@ -246,12 +246,10 @@ export function selectNonOverlappingLabels(candidates = [], rectangles = null, o
     .filter(Boolean)
     .sort(compareLabelScores);
   const selected = [];
-  const rejected = [];
   const selectedRects = [];
 
   for (const candidate of normalizedCandidates) {
     if (selected.length >= maxLabels && !protectedPaths.has(candidate.path)) {
-      rejected.push({ ...candidate, reason: "limit" });
       continue;
     }
 
@@ -259,8 +257,6 @@ export function selectNonOverlappingLabels(candidates = [], rectangles = null, o
     if (!rect) {
       if (allowMissingRect || protectedPaths.has(candidate.path)) {
         selected.push(candidate);
-      } else {
-        rejected.push({ ...candidate, reason: "missing-rect" });
       }
       continue;
     }
@@ -270,18 +266,12 @@ export function selectNonOverlappingLabels(candidates = [], rectangles = null, o
     if (!overlaps || protectedPaths.has(candidate.path)) {
       selected.push(candidate);
       selectedRects.push(paddedRect);
-    } else {
-      rejected.push({ ...candidate, reason: "overlap" });
     }
   }
 
   return {
     selected,
-    rejected,
-    selectedPaths: new Set(selected.map((candidate) => candidate.path)),
-    rejectedPaths: new Set(rejected.map((candidate) => candidate.path)),
-    selectedPathList: selected.map((candidate) => candidate.path),
-    rejectedPathList: rejected.map((candidate) => candidate.path)
+    selectedPaths: new Set(selected.map((candidate) => candidate.path))
   };
 }
 
@@ -364,12 +354,11 @@ export function decideVisibleLabels(notes = [], options = {}) {
     : (options.stats instanceof Map ? options.stats : computeNoteLinkStats(noteList.map((item) => item.note)));
   const policy = options.policy || getLabelVisibilityPolicy(options.zoom);
   const resolvePath = cache ? cache.resolvePath : buildPathIndex(noteList).resolvePath;
-  const forcedVisiblePaths = getForcedVisiblePaths(noteList, resolvePath, options);
+  const forcedVisiblePaths = getForcedVisiblePaths(resolvePath, options);
   const automaticVisiblePaths = policy.showAll
     ? new Set(allPaths)
     : getAutomaticVisiblePaths(noteList, stats, policy, cache);
   let visiblePaths = new Set([...automaticVisiblePaths, ...forcedVisiblePaths]);
-  let overlapSelection = null;
 
   if (options.labelRectangles) {
     const rankedLabels = rankLabelsByScore(noteList.map((item) => item.note), {
@@ -377,7 +366,7 @@ export function decideVisibleLabels(notes = [], options = {}) {
       stats,
       forceVisiblePaths: forcedVisiblePaths
     }).filter((entry) => visiblePaths.has(entry.path));
-    overlapSelection = selectNonOverlappingLabels(rankedLabels, options.labelRectangles, {
+    const overlapSelection = selectNonOverlappingLabels(rankedLabels, options.labelRectangles, {
       padding: options.labelOverlapPadding,
       maxLabels: policy.labelCap,
       protectedPaths: forcedVisiblePaths,
@@ -386,18 +375,10 @@ export function decideVisibleLabels(notes = [], options = {}) {
     visiblePaths = overlapSelection.selectedPaths;
   }
 
-  const hiddenPathList = allPaths.filter((path) => !visiblePaths.has(path));
-
   return {
     policy,
     stats,
-    visiblePaths,
-    hiddenPaths: new Set(hiddenPathList),
-    visiblePathList: allPaths.filter((path) => visiblePaths.has(path)),
-    hiddenPathList,
-    automaticVisiblePaths,
-    forcedVisiblePaths,
-    overlapSelection
+    visiblePaths
   };
 }
 
@@ -427,7 +408,7 @@ function buildPathIndex(noteList) {
 
   for (const item of noteList) {
     byPath.set(item.path, item);
-    for (const alias of getAliases(item)) {
+    for (const alias of getNoteAliasKeys(item.path, item.title)) {
       if (!byAlias.has(alias)) byAlias.set(alias, item.path);
     }
   }
@@ -438,17 +419,13 @@ function buildPathIndex(noteList) {
       const path = getPath(value);
       if (path && byPath.has(path)) return path;
 
-      const cleaned = cleanRef(value);
+      const cleaned = cleanWikiRef(value);
       if (!cleaned) return null;
       if (byPath.has(cleaned)) return cleaned;
 
       return byAlias.get(normalizeKey(cleaned)) || null;
     }
   };
-}
-
-function getAliases(item) {
-  return getNoteAliasKeys(item.path, item.title);
 }
 
 function getPath(value) {
@@ -566,7 +543,7 @@ function getAutomaticVisiblePaths(noteList, stats, policy, cache = null) {
   return visible;
 }
 
-function getForcedVisiblePaths(noteList, resolvePath, options) {
+function getForcedVisiblePaths(resolvePath, options) {
   const forced = new Set();
   const add = (value) => {
     if (!value) return;
@@ -816,10 +793,6 @@ function compareLevel(a, b) {
   if (a === Infinity) return 1;
   if (b === Infinity) return -1;
   return a - b;
-}
-
-function cleanRef(value) {
-  return cleanWikiRef(value);
 }
 
 function compareText(a, b) {

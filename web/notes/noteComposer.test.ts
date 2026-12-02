@@ -11,19 +11,8 @@ import {
   titleFromText
 } from "./noteComposer.ts";
 
-test("composeRaw writes canonical title and parent frontmatter and removes schema extras", () => {
-  const raw = composeRaw(
-    {
-      frontmatterEntries: [
-        { key: "title", lines: ['title: "Old"'] },
-        { key: "level", lines: ["level: 4"] },
-        { key: "group", lines: ["group: legacy"] },
-        { key: "custom", lines: ["custom: keep-me"] }
-      ]
-    },
-    "# Body\n",
-    { title: 'New "Title"', parentRef: "[[parent-note]]" }
-  );
+test("composeRaw writes canonical title and parent frontmatter", () => {
+  const raw = composeRaw("# Body\n", { title: 'New "Title"', parentRef: "[[parent-note]]" });
 
   assert.equal(
     raw,
@@ -63,8 +52,8 @@ test("titleFromText and bodyFromText preserve pasted Markdown content", () => {
   const text = "# Pasted Loose\n\nA loose pasted note.";
 
   assert.equal(titleFromText(text), "Pasted Loose");
-  assert.equal(bodyFromText(text, "Pasted Loose"), "# Pasted Loose\n\nA loose pasted note.\n");
-  assert.equal(bodyFromText("", "Empty Note"), "");
+  assert.equal(bodyFromText(text), "# Pasted Loose\n\nA loose pasted note.\n");
+  assert.equal(bodyFromText(""), "");
 });
 
 test("available display titles and filenames avoid collisions deterministically", () => {

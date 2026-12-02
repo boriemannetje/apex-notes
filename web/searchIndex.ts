@@ -338,7 +338,7 @@ export function getTrigrams(value: unknown): Set<string> {
   return trigrams;
 }
 
-function normalizeNoteList(notes: SearchNoteCollection | null | undefined): SearchNote[] {
+export function normalizeNoteList<T>(notes: Iterable<T> | T[] | null | undefined): T[] {
   if (!notes) return [];
   return Array.isArray(notes) ? notes : [...notes];
 }
@@ -388,7 +388,7 @@ function isSearchNoteObject(note: SearchNote | null | undefined): note is Search
   return Boolean(note && typeof note === "object");
 }
 
-function normalizeSearchText(value: unknown): string {
+export function normalizeSearchText(value: unknown): string {
   return String(value || "")
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "")
@@ -404,7 +404,7 @@ function finiteNumber(value: unknown, fallback: number): number {
   return Number.isFinite(number) ? number : fallback;
 }
 
-function positiveInteger(value: unknown, fallback: number): number {
+export function positiveInteger(value: unknown, fallback: number): number {
   const number = Math.floor(Number(value));
   return Number.isFinite(number) && number > 0 ? number : fallback;
 }

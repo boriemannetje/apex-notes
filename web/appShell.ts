@@ -9,7 +9,8 @@ import { getCurrent, onOpenUrl } from "@tauri-apps/plugin-deep-link";
 import { confirm as confirmNative } from "@tauri-apps/plugin-dialog";
 import {
   detectLargeGraphMode,
-  selectLargeModeReferenceEdges
+  selectLargeModeReferenceEdges,
+  undirectedPairKey
 } from "./graphLargeMode.ts";
 import { LARGE_GRAPH_CONFIG } from "./graphConfig.ts";
 import { createGraphIndex } from "./graphModel.ts";
@@ -83,7 +84,6 @@ import {
   createAnnotationId,
   documentBounds,
   emptyAnnotationDocument,
-  hitTestAnnotation,
   normalizeAnnotationDocument,
   rectangleGeometry,
   resizeAnnotation,
@@ -2264,7 +2264,7 @@ async function invokeNative(command, args = {}) {
   const day = localDay();
   const writes = command === "create_notes" ? args.notes : (command === "trash_notes" ? [] : [{ path: args.path, raw: args.raw }]);
   const capturedEditorDates = workspace.id === state.activeWorkspaceId && state.editorView &&
-    writes.some((write) => write.path === state.selectedPath && parseNote(write.path, write.raw).body === parseNote(write.path, composeRaw({}, getEditorBody(), { title: "" })).body)
+    writes.some((write) => write.path === state.selectedPath && parseNote(write.path, write.raw).body === parseNote(write.path, composeRaw(getEditorBody(), { title: "" })).body)
     ? { path: state.selectedPath, dates: getEditorNoteDates(state.editorView.state) }
     : null;
   return queueWorkspaceDateTask(context, async () => {
@@ -3871,7 +3871,7 @@ async function performAutosaveSelectedNote() {
   }
 
   const historyBefore = snapshotWorkspaceForHistory();
-  const raw = composeRaw(note, getEditorBody(), getInfoValues(note));
+  const raw = composeRaw(getEditorBody(), getInfoValues(note));
   const path = note.path;
   const token = ++state.saveToken;
   const workspaceContext = captureWorkspaceContext();
@@ -3994,7 +3994,7 @@ async function updateRenamedNoteLinks(previousNote, updatedNote, previousGraphIn
     updatedLinkCount += rewrite.count;
     writes.push({
       path: note.path,
-      raw: composeRaw(note, rewrite.body, frontmatterValuesForNote(note))
+      raw: composeRaw(rewrite.body, frontmatterValuesForNote(note))
     });
   }
 
@@ -4025,7 +4025,7 @@ async function removeDeletedNoteLinks(deletedNotes, previousGraphIndex) {
     const nextParentRef = deletedByPath.has(previousGraphIndex?.parents?.get(note.path))
       ? null
       : frontmatterValuesForNote(note).parentRef;
-    const raw = composeRaw(note, rewrite.body, {
+    const raw = composeRaw(rewrite.body, {
       title: note.title,
       parentRef: nextParentRef
     });
@@ -4282,7 +4282,7 @@ function renderGraph({ preserveView } = { preserveView: true }) {
     : null;
   state.selectionRectElement = null;
 
-  const notes = getRenderableNotes();
+  const notes = state.sortedNotes;
   state.positions = buildPositions(notes);
   state.nodeSizes = buildNodeSizes(notes);
   state.graphBounds = combineGraphBounds(notes.length ? getGraphBounds(state.positions) : null, documentBounds(state.annotations));
@@ -4665,10 +4665,6 @@ function isReferenceEdgeSelected(edge, selectedPaths = state.selectedPaths) {
   return Boolean(edge && (selectedPaths.has(edge.from) || selectedPaths.has(edge.to)));
 }
 
-function getRenderableNotes() {
-  return state.sortedNotes;
-}
-
 function compareGraphNotes(a, b) {
   if (a.level !== b.level) return a.level - b.level;
   const parentA = a.parentNote ? a.parentNote.title : "";
@@ -4756,10 +4752,6 @@ function getRenderableReferenceEdges(notes) {
   }
 
   return edges;
-}
-
-function undirectedPairKey(a, b) {
-  return a < b ? `${a}::${b}` : `${b}::${a}`;
 }
 
 function renderGraphNode(canvas, note) {
@@ -7365,11 +7357,6 @@ function eventToGraphPoint(event) {
   return svgPointToGraphPoint(point);
 }
 
-function clientPointToGraphPoint(clientX, clientY) {
-  const point = clientToSvgPoint(clientX, clientY);
-  return svgPointToGraphPoint(point);
-}
-
 function clientPointToGraphCanvasPoint(clientX, clientY) {
   if (
     !els.graph ||
@@ -7571,7 +7558,7 @@ async function connectLooseNoteToParent(child, parent) {
 
   const historyBefore = snapshotWorkspaceForHistory();
   const parentPlan = getParentConnectionPlan(parent, child);
-  const childRaw = composeRaw(child, child.body, {
+  const childRaw = composeRaw(child.body, {
     title: child.title,
     parentRef: `[[${parent.basename}]]`
   });
@@ -7650,7 +7637,7 @@ async function connectNoteReference(source, target) {
   }
 
   const body = appendBodyReference(source.body, target);
-  const raw = composeRaw(source, body, frontmatterValuesForNote(source));
+  const raw = composeRaw(body, frontmatterValuesForNote(source));
 
   try {
     await invokeNative("write_note", {
@@ -7720,7 +7707,7 @@ function getParentConnectionPlan(parent, child) {
   const values = getParentConnectionValues(parent, child);
   return {
     ...values,
-    raw: composeRaw(parent, parent.body, values)
+    raw: composeRaw(parent.body, values)
   };
 }
 
@@ -7976,7 +7963,7 @@ async function createNoteFromPastedText(text, point) {
   const raw = createNoteRaw({
     title,
     parent: null,
-    body: bodyFromText(text, title)
+    body: bodyFromText(text)
   });
 
   return createNotesBatch([
@@ -8157,7 +8144,7 @@ async function importMarkdownFiles(files, point) {
     const raw = createNoteRaw({
       title,
       parent,
-      body: bodyFromText(text, title)
+      body: bodyFromText(text)
     });
 
     reservedPaths.add(path);
