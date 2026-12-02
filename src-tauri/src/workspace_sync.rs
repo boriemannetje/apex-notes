@@ -11,6 +11,7 @@ use std::{
 };
 use tauri::Manager;
 
+mod graph;
 pub(super) mod upkeep;
 
 const MAX_EXPORT_BYTES: usize = 16 * 1024 * 1024;
@@ -132,7 +133,12 @@ fn apply_and_reload(
     connection: &Connection,
     export: Export,
 ) -> Result<SyncResult, String> {
-    let outcome = import_export(&notes_root, &connection.id, export);
+    let outcome = import_export(
+        &notes_root,
+        &connection.id,
+        export,
+        connection.automatic_upkeep,
+    );
     let (conflicts, updated, unchanged, warning) = match outcome {
         Ok((conflicts, updated, unchanged)) => (conflicts, updated, unchanged, None),
         Err(error) if error.partial => (Vec::new(), 0, 0, Some(error.message)),
@@ -564,7 +570,7 @@ fn ensure_parents(root: &Path, relative: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn keep_copy(root: &Path, category: &str, relative: &str, bytes: &[u8]) -> Result<String, String> {
+fn private_recovery_root(root: &Path, category: &str) -> Result<PathBuf, String> {
     let directory = root.join(category);
     private_directory(&directory)?;
     #[cfg(unix)]
@@ -576,6 +582,11 @@ fn keep_copy(root: &Path, category: &str, relative: &str, bytes: &[u8]) -> Resul
             return Err("Recovery directories must be private to the current user (0700)".into());
         }
     }
+    Ok(directory)
+}
+
+fn keep_copy(root: &Path, category: &str, relative: &str, bytes: &[u8]) -> Result<String, String> {
+    let directory = private_recovery_root(root, category)?;
     let generation = hash(bytes);
     let generation_root = directory.join(&generation);
     private_directory(&generation_root)?;
@@ -687,7 +698,7 @@ impl From<&str> for ImportFailure {
 struct JournalEntry {
     path: PathBuf,
     before: Option<Vec<u8>>,
-    after: Vec<u8>,
+    after: Option<Vec<u8>>,
 }
 
 fn write_journaled(
@@ -700,16 +711,60 @@ fn write_journaled(
     journal.push(JournalEntry {
         path,
         before,
-        after,
+        after: Some(after),
     });
     let entry = journal.last().unwrap();
     super::atomic_write_file(
         &entry.path,
-        &entry.after,
+        entry.after.as_deref().unwrap(),
         entry.before.as_deref(),
         MAX_EXPORT_BYTES as u64,
     )
     .map_err(|_| "Workspace changed or an import write failed".into())
+}
+
+// Capture the original with rename before checking bytes, so an external edit
+// between preflight and archival cannot be unlinked by mistake. If a third
+// party also recreates the source, retain both versions for recovery.
+fn retire_journaled(
+    journal: &mut Vec<JournalEntry>,
+    path: PathBuf,
+    expected: Vec<u8>,
+) -> Result<(), String> {
+    let parent = path.parent().ok_or("Missing archive parent")?;
+    let staging = parent.join(".apex-sync-backups").join(format!(
+        ".retire-{}-{}",
+        std::process::id(),
+        crate::now_ms()
+    ));
+    OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&staging)
+        .map_err(|_| "Could not reserve a retirement recovery path")?;
+    if fs::rename(&path, &staging).is_err() {
+        let _ = fs::remove_file(&staging);
+        return Err("Workspace changed before target archival".into());
+    }
+    let captured = read_regular(&staging, MAX_EXPORT_BYTES);
+    if captured.as_ref().ok().and_then(Option::as_deref) != Some(&expected) {
+        if fs::hard_link(&staging, &path).is_ok() {
+            let _ = fs::remove_file(&staging);
+        }
+        return Err(format!(
+            "Target changed during archival. Its latest bytes were restored or retained at {}.",
+            staging.display()
+        ));
+    }
+    journal.push(JournalEntry {
+        path: path.clone(),
+        before: Some(expected),
+        after: None,
+    });
+    fs::remove_file(&staging).map_err(|_| "Could not finish target archival")?;
+    fs::File::open(parent)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|_| "Could not persist target archival".into())
 }
 
 fn rollback(journal: &[JournalEntry]) -> bool {
@@ -725,7 +780,7 @@ fn rollback(journal: &[JournalEntry]) -> bool {
         if current == entry.before {
             continue;
         }
-        if current.as_deref() != Some(entry.after.as_slice()) {
+        if current != entry.after {
             complete = false;
             continue;
         }
@@ -733,7 +788,7 @@ fn rollback(journal: &[JournalEntry]) -> bool {
             super::atomic_write_file(
                 &entry.path,
                 before,
-                Some(&entry.after),
+                entry.after.as_deref(),
                 MAX_EXPORT_BYTES as u64,
             )
         } else {
@@ -767,10 +822,72 @@ fn reject_existing_aliases(root: &Path, relative: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn retire_superseded_targets(
+    root: &Path,
+    candidates: &mut BTreeMap<String, (String, String)>,
+    state: &mut ImportState,
+    journal: &mut Vec<JournalEntry>,
+) -> Result<(BTreeSet<String>, usize), String> {
+    let mut retired = BTreeSet::new();
+    let mut archived = 0;
+    if candidates.is_empty() {
+        return Ok((retired, archived));
+    }
+
+    // Inspect the accepted disk versions (including local notes and conflicts),
+    // after importing Markdown and before changing positions or the manifest.
+    for name in scan_markdown(root)? {
+        let path = crate::safe_child_path(root, &name)?;
+        let bytes = read_regular(&path, MAX_EXPORT_BYTES)?
+            .ok_or("Workspace changed while checking target links")?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| "Could not read local target links")?;
+        for link in text
+            .split("[[")
+            .skip(1)
+            .filter_map(|part| part.split_once("]]").map(|(inner, _)| inner))
+        {
+            let target = link
+                .split('|')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let target = target.strip_prefix("notes/").unwrap_or(&target);
+            let stem = target.strip_suffix(".md").unwrap_or(target);
+            if stem.starts_with("milestone-date-") {
+                candidates.remove(&format!("{stem}.md"));
+            }
+        }
+        if candidates.is_empty() {
+            return Ok((retired, archived));
+        }
+    }
+    for (target, (day, day_hash)) in candidates.iter() {
+        let day_path = crate::safe_child_path(root, day)?;
+        if !read_regular(&day_path, MAX_EXPORT_BYTES)?.is_some_and(|raw| hash(&raw) == *day_hash) {
+            return Err("Replacement day changed during import".into());
+        }
+        reject_existing_aliases(root, target)?;
+        let path = crate::safe_child_path(root, target)?;
+        if let Some(bytes) = read_regular(&path, MAX_EXPORT_BYTES)? {
+            if state.hashes.get(target) != Some(&hash(&bytes)) {
+                continue;
+            }
+            keep_copy(root, ".apex-sync-backups", target, &bytes)?;
+            retire_journaled(journal, path, bytes)?;
+            archived += 1;
+        }
+        state.hashes.remove(target);
+        retired.insert(target.clone());
+    }
+    Ok((retired, archived))
+}
+
 fn import_export(
     root: &Path,
     connection_id: &str,
     export: Export,
+    automatic_upkeep: bool,
 ) -> Result<(Vec<String>, usize, usize), ImportFailure> {
     validate_export(&export)?;
     if !valid_id(connection_id) {
@@ -826,6 +943,9 @@ fn import_export(
     let manifest_path = root.join("manifest.json");
     reject_existing_aliases(root, "manifest.json")?;
     let old_manifest = read_regular(&manifest_path, MAX_EXPORT_BYTES)?;
+    let incoming_names: BTreeSet<_> = export.files.keys().cloned().collect();
+    let mut new_notes = BTreeSet::new();
+    let mut accepted_days = BTreeMap::new();
     let mut plans = Vec::new();
     let mut local_bytes = 0usize;
     for (relative, incoming) in export.files {
@@ -846,6 +966,22 @@ fn import_export(
             (None, None) => true,
             _ => false,
         };
+        if current.is_none() && replace && relative.ends_with(".md") {
+            new_notes.insert(relative.clone());
+        }
+        if automatic_upkeep && (identical || replace) {
+            if let Some(date) = relative
+                .strip_prefix("day-")
+                .and_then(|name| name.strip_suffix(".md"))
+            {
+                if crate::validate_day(Some(date)).is_ok() {
+                    accepted_days.insert(
+                        format!("milestone-date-{date}.md"),
+                        (relative.clone(), incoming_hash.clone()),
+                    );
+                }
+            }
+        }
         plans.push((
             relative,
             incoming,
@@ -855,30 +991,89 @@ fn import_export(
             replace,
         ));
     }
+    accepted_days
+        .retain(|target, _| !incoming_names.contains(target) && state.hashes.contains_key(target));
+    let (sidecars, markdown): (Vec<_>, Vec<_>) = plans
+        .into_iter()
+        .partition(|(path, ..)| graph::is_graph(path));
     let mut journal = Vec::new();
     let outcome = (|| -> Result<(Vec<String>, usize, usize), String> {
         let mut conflicts = Vec::new();
         let mut updated = 0;
         let mut unchanged = 0;
-        for (relative, incoming, incoming_hash, current, identical, replace) in plans {
-            if identical {
-                state.hashes.insert(relative, incoming_hash);
-                unchanged += 1;
-            } else if replace {
-                if let Some(previous) = &current {
-                    keep_copy(root, ".apex-sync-backups", &relative, previous)?;
-                }
-                let path = ensure_parents(root, &relative)?;
-                write_journaled(&mut journal, path, incoming.into_bytes(), current)?;
-                state.hashes.insert(relative, incoming_hash);
-                updated += 1;
+        for (apply_graph, group) in [(false, markdown), (true, sidecars)] {
+            let retiring = if apply_graph {
+                let (retired, archived) =
+                    retire_superseded_targets(root, &mut accepted_days, &mut state, &mut journal)?;
+                updated += archived;
+                retired
             } else {
-                conflicts.push(keep_copy(
-                    root,
-                    ".apex-sync-conflicts",
-                    &relative,
-                    incoming.as_bytes(),
-                )?);
+                BTreeSet::new()
+            };
+            for (relative, incoming, incoming_hash, current, identical, replace) in group {
+                let managed = automatic_upkeep && graph::is_graph(&relative);
+                let resolution = if identical {
+                    Some(graph::Merge {
+                        content: None,
+                        conflict: false,
+                    })
+                } else if let Some(local) = current.as_deref().filter(|_| managed) {
+                    graph::reconcile(
+                        root,
+                        connection_id,
+                        &relative,
+                        local,
+                        incoming.as_bytes(),
+                        state.hashes.get(&relative),
+                        &incoming_hash,
+                        replace,
+                        &retiring,
+                        &new_notes,
+                    )?
+                } else if replace {
+                    Some(graph::Merge {
+                        content: Some(incoming.as_bytes().to_vec()),
+                        conflict: false,
+                    })
+                } else {
+                    None
+                };
+
+                if resolution.as_ref().is_none_or(|merge| merge.conflict) {
+                    conflicts.push(keep_copy(
+                        root,
+                        ".apex-sync-conflicts",
+                        &relative,
+                        incoming.as_bytes(),
+                    )?);
+                }
+                let Some(resolution) = resolution else {
+                    continue;
+                };
+                if managed {
+                    graph::save_snapshot(
+                        root,
+                        connection_id,
+                        &relative,
+                        incoming.as_bytes(),
+                        &mut journal,
+                    )?;
+                }
+                if let Some(content) = resolution.content {
+                    if let Some(previous) = &current {
+                        keep_copy(root, ".apex-sync-backups", &relative, previous)?;
+                    }
+                    write_journaled(
+                        &mut journal,
+                        ensure_parents(root, &relative)?,
+                        content,
+                        current,
+                    )?;
+                    updated += 1;
+                } else {
+                    unchanged += 1;
+                }
+                state.hashes.insert(relative, incoming_hash);
             }
         }
         // Never trust an exported manifest to delete or hide local notes.
@@ -939,6 +1134,13 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+    fn import_export(
+        root: &Path,
+        connection: &str,
+        export: Export,
+    ) -> Result<(Vec<String>, usize, usize), ImportFailure> {
+        super::import_export(root, connection, export, false)
     }
     fn export(items: &[(&str, &str)]) -> Export {
         Export {
@@ -1076,6 +1278,11 @@ mod tests {
             fs::read_to_string(root.join("dates.json")).unwrap(),
             "private dates"
         );
+    }
+
+    mod graph {
+        use super::*;
+        include!("workspace_sync/graph_tests.rs");
     }
 
     #[test]
