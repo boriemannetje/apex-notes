@@ -479,7 +479,10 @@ async function drainWorkspaceOperations() {
 async function handleWorkspaceDeepLink(request) {
   upkeepEpoch += 1;
   upkeepPending = null;
-  if (upkeepApplying) await upkeepApplying;
+  if (upkeepApplying) {
+    // An explicit request always gets its own fresh attempt after the disk commit.
+    await upkeepApplying.catch(() => undefined);
+  }
   if (state.activeInteraction || isAnyDialogOpen() || !els.graphCreatePopover.hidden || state.renamingWorkspaceId) {
     setStatus("Finish the current edit or dialog, then click Open in Apex Notes again");
     return;
@@ -549,6 +552,7 @@ function refreshSyncedAliases({ preserveSelection = false } = {}) {
     if (alias.id === refreshed.id || alias.notesPath !== refreshed.notesPath) continue;
     const identity = { id: alias.id, rootPath: alias.rootPath, view: alias.view };
     if (preserveSelection) {
+      identity.workspaceName = alias.workspaceName;
       identity.selectedPath = alias.selectedPath;
       identity.selectedPaths = alias.selectedPaths;
       identity.filter = alias.filter;
@@ -1928,7 +1932,7 @@ function readyForUpkeep() {
 }
 
 async function checkWorkspaceUpkeep() {
-  if (upkeepChecking || upkeepApplying || !readyForUpkeep()) return;
+  if (upkeepChecking || upkeepApplying) return;
   const notesPath = state.notesPath;
   const epoch = upkeepEpoch;
   const now = Date.now();
@@ -1936,6 +1940,7 @@ async function checkWorkspaceUpkeep() {
     upkeepPending = null;
   }
   if (!upkeepPending && now < (upkeepNextCheck.get(notesPath) || 0)) return;
+  if (!readyForUpkeep()) return;
   upkeepChecking = true;
   try {
     if (!upkeepPending) {
