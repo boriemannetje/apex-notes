@@ -753,6 +753,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             read_workspace,
             workspace_sync::sync_workspace,
+            workspace_sync::upkeep::prepare_workspace_upkeep,
+            workspace_sync::upkeep::apply_workspace_upkeep,
             list_note_files,
             read_notes,
             create_workspace,

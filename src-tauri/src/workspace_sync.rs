@@ -11,6 +11,8 @@ use std::{
 };
 use tauri::Manager;
 
+pub(super) mod upkeep;
+
 const MAX_EXPORT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CONFIG_BYTES: usize = 64 * 1024;
 const MAX_STATE_BYTES: usize = 4 * 1024 * 1024;
@@ -25,12 +27,14 @@ struct Connections {
     connections: Vec<Connection>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Connection {
     id: String,
     root_path: String,
     export_url: String,
+    #[serde(default)]
+    automatic_upkeep: bool,
     #[serde(default)]
     authorization: Option<String>,
     #[serde(default)]
@@ -99,11 +103,7 @@ pub(super) async fn sync_workspace(
     app: tauri::AppHandle,
     connection_id: String,
 ) -> Result<SyncResult, String> {
-    let config_path = app
-        .path()
-        .app_local_data_dir()
-        .map_err(|_| "Could not resolve private connection configuration")?
-        .join("sync-connections.json");
+    let config_path = connection_config_path(&app)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = SYNC_LOCK
             .try_lock()
@@ -111,34 +111,52 @@ pub(super) async fn sync_workspace(
         let connection = read_connection(&config_path, &connection_id)?;
         let (root, notes_root) = resolve_root(&connection.root_path)?;
         let export = fetch_export(&connection)?;
-        let outcome = import_export(&notes_root, &connection.id, export);
-        let (conflicts, updated, unchanged, warning) = match outcome {
-            Ok((conflicts, updated, unchanged)) => (conflicts, updated, unchanged, None),
-            Err(error) if error.partial => (Vec::new(), 0, 0, Some(error.message)),
-            Err(error) => return Err(error.message),
-        };
-        let root_path = root.to_string_lossy().into_owned();
-        let notes_path = notes_root.to_string_lossy().into_owned();
-        // A late external filesystem change must not leave the renderer editing
-        // its pre-import snapshot. A null workspace requires the UI to invalidate
-        // every tab addressing this root before it unlocks editing.
-        let (workspace, reload_required, warning) = match super::workspace_from_paths(root, notes_root) {
-            Ok(workspace) => (Some(workspace), false, warning),
-            Err(_) => (None, true, Some("Sync could not reload the workspace after writing. Close affected tabs and reopen the folder before editing; local files and recovery copies are preserved.".into())),
-        };
-        Ok(SyncResult {
-            workspace,
-            root_path,
-            notes_path,
-            reload_required,
-            conflicts,
-            updated,
-            unchanged,
-            warning,
-        })
+        upkeep::invalidate();
+        apply_and_reload(root, notes_root, &connection, export)
     })
     .await
     .map_err(|_| "Workspace sync worker failed".to_string())?
+}
+
+fn connection_config_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    Ok(app
+        .path()
+        .app_local_data_dir()
+        .map_err(|_| "Could not resolve private connection configuration")?
+        .join("sync-connections.json"))
+}
+
+fn apply_and_reload(
+    root: PathBuf,
+    notes_root: PathBuf,
+    connection: &Connection,
+    export: Export,
+) -> Result<SyncResult, String> {
+    let outcome = import_export(&notes_root, &connection.id, export);
+    let (conflicts, updated, unchanged, warning) = match outcome {
+        Ok((conflicts, updated, unchanged)) => (conflicts, updated, unchanged, None),
+        Err(error) if error.partial => (Vec::new(), 0, 0, Some(error.message)),
+        Err(error) => return Err(error.message),
+    };
+    let root_path = root.to_string_lossy().into_owned();
+    let notes_path = notes_root.to_string_lossy().into_owned();
+    // A late external filesystem change must not leave the renderer editing
+    // its pre-import snapshot. A null workspace requires the UI to invalidate
+    // every tab addressing this root before it unlocks editing.
+    let (workspace, reload_required, warning) = match super::workspace_from_paths(root, notes_root) {
+        Ok(workspace) => (Some(workspace), false, warning),
+        Err(_) => (None, true, Some("Sync could not reload the workspace after writing. Close affected tabs and reopen the folder before editing; local files and recovery copies are preserved.".into())),
+    };
+    Ok(SyncResult {
+        workspace,
+        root_path,
+        notes_path,
+        reload_required,
+        conflicts,
+        updated,
+        unchanged,
+        warning,
+    })
 }
 
 fn valid_id(value: &str) -> bool {
@@ -149,12 +167,9 @@ fn valid_id(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
 
-fn read_connection(path: &Path, id: &str) -> Result<Connection, String> {
+fn read_connections(path: &Path) -> Result<Vec<Connection>, String> {
     #[cfg(not(unix))]
     return Err("Private sync is currently supported only on systems with verified owner-only file permissions".into());
-    if !valid_id(id) {
-        return Err("Invalid sync connection ID".into());
-    }
     let metadata = fs::symlink_metadata(path)
         .map_err(|_| "Configure sync-connections.json in Apex Notes application support first")?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
@@ -182,8 +197,14 @@ fn read_connection(path: &Path, id: &str) -> Result<Connection, String> {
             return Err("Sync connections need unique valid IDs".into());
         }
     }
-    let connection = config
-        .connections
+    Ok(config.connections)
+}
+
+fn read_connection(path: &Path, id: &str) -> Result<Connection, String> {
+    if !valid_id(id) {
+        return Err("Invalid sync connection ID".into());
+    }
+    let connection = read_connections(path)?
         .into_iter()
         .find(|entry| entry.id == id)
         .ok_or("Unknown local sync connection; provision it in sync-connections.json first")?;
@@ -933,6 +954,7 @@ mod tests {
             id: "diary".into(),
             root_path: "/tmp/workspace".into(),
             export_url: "https://example.com/api/apex-export".into(),
+            automatic_upkeep: false,
             authorization: Some("Bearer private-test-token".into()),
             sites_authorization: None,
         }
