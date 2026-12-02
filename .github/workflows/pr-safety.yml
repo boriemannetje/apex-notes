@@ -19,7 +19,8 @@ concurrency:
 jobs:
   web-unit-and-browser-smoke:
     name: web unit + browser smoke
-    runs-on: ubuntu-latest
+    # Playwright 1.60 ships Chromium dependencies for Ubuntu 24.04.
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout
