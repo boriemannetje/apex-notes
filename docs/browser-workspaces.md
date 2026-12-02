@@ -48,6 +48,14 @@ It must be a regular, current-user-owned file with owner-only permissions (`0600
 
 Only HTTPS endpoints without URL credentials, query strings, or fragments are accepted. Redirects are rejected so credentials are not forwarded to another endpoint. Connection files and responses are size-limited. HTTP/authentication errors are reported without revealing headers or response contents. Private sync currently requires Unix owner/permission checks; unsupported platforms fail closed rather than ignore those protections.
 
+## Automatic upkeep in 0.1.12
+
+Set `"automaticUpkeep": true` on a trusted local connection to refresh the workspace while it is open. The default is off. Only one opted-in connection may match the active notes folder. Apex checks a visible, idle workspace, defers during editing, and waits about 15 minutes between successful checks. Manual browser handoffs still ask for confirmation. Closing Apex stops automatic checks.
+
+For this connection, both manual and automatic sync reconcile `layout.json` by note path and annotations by ID. An unchanged generated entry can advance while a manual position, drawing or deletion is retained. When local and incoming changes diverge, Apex saves the incoming sidecar in the private conflict directory. The last remote layout and annotations are stored under `.apex-sync-baselines/<connection>/`. Existing whole-file provenance is adopted on an exact match or recovered from matching historical bytes. Ambiguous changes stay local.
+
+If an export previously supplied `milestone-date-YYYY-MM-DD.md` and now supplies `day-YYYY-MM-DD.md` for that date, the opted-in importer can retire the placeholder. It requires the replacement diary file to match the accepted export and the placeholder to be unedited or already absent. Any retained wiki link to the placeholder filename keeps it in place. Retired files are recoverable from `.apex-sync-backups/`.
+
 ## Export v1 format
 
 The configured endpoint must return a bounded UTF-8 JSON object. `files` maps paths relative to the workspace's note root to file **content strings**, not download URLs:
@@ -71,7 +79,7 @@ Limits: 16 MiB response, 5,000 files. The destination must already exist; if it 
 - Sync never deletes a local Markdown note merely because the remote export omitted it.
 - A changed remote file replaces a local file only if it still matches the last successfully imported version. Identical content is accepted without rewriting it.
 - Locally edited or deleted files, and first-import name collisions, are preserved. Incoming alternatives are saved under `.apex-sync-conflicts/`; the app reports conflicts instead of silently choosing the remote version. Dot-directories are not loaded as notes.
-- Local layout/annotation edits receive the same conflict protection. `dates.json` remains local and unchanged by the importer.
+- Connections with automatic upkeep disabled apply the same whole-file conflict protection to layout and annotations. `dates.json` remains local and unchanged by the importer.
 - The manifest is rebuilt from actual Markdown files rather than blindly adopting the supplied list.
 - Inputs are validated before mutation. Writes are atomic per file, with a rollback journal and provenance state written last. If concurrent external changes prevent complete rollback, they are preserved and the app reloads the fresh disk state with a warning. Do not edit the same workspace concurrently in another program during sync.
 - This is an incoming snapshot sync, not two-way editing or an unattended background service. Resolve reported conflicts explicitly before treating local and remote content as identical.

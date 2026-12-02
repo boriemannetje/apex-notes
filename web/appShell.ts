@@ -152,6 +152,11 @@ let deepLinkEpoch = 0;
 let stopDeepLinks = null;
 let deepLinkBusy = false;
 let deepLinkImporting = false;
+const upkeepNextCheck = new Map();
+let upkeepChecking = false;
+let upkeepApplying = null;
+let upkeepPending = null;
+let upkeepEpoch = 0;
 const pendingNativeOperations = new Set();
 const pendingUiOperations = new Set();
 const failedNativeWrites = new Set();
@@ -340,6 +345,9 @@ export function initializeApp() {
 
 export function disposeApp() {
   deepLinkEpoch += 1;
+  upkeepEpoch += 1;
+  upkeepPending = null;
+  upkeepNextCheck.clear();
   stopDeepLinks?.();
   stopDeepLinks = null;
   graphPinch = null;
@@ -469,6 +477,12 @@ async function drainWorkspaceOperations() {
 }
 
 async function handleWorkspaceDeepLink(request) {
+  upkeepEpoch += 1;
+  upkeepPending = null;
+  if (upkeepApplying) {
+    // An explicit request always gets its own fresh attempt after the disk commit.
+    await upkeepApplying.catch(() => undefined);
+  }
   if (state.activeInteraction || isAnyDialogOpen() || !els.graphCreatePopover.hidden || state.renamingWorkspaceId) {
     setStatus("Finish the current edit or dialog, then click Open in Apex Notes again");
     return;
@@ -519,12 +533,7 @@ async function handleWorkspaceDeepLink(request) {
       : conflicts
       ? `Synced with ${conflicts} conflict${conflicts === 1 ? "" : "s"}. Local files preserved; incoming copies are in .apex-sync-conflicts.`
       : (request.action === "sync" ? "Workspace synced and opened" : "Workspace opened from browser"), { reloadLayout: true });
-    const refreshed = getActiveWorkspace();
-    for (const alias of state.workspaces) {
-      if (alias.id === refreshed.id || alias.notesPath !== refreshed.notesPath) continue;
-      const identity = { id: alias.id, rootPath: alias.rootPath, view: alias.view };
-      Object.assign(alias, refreshed, identity, { undoStack: [], redoStack: [], dirty: false });
-    }
+    refreshSyncedAliases();
   } catch {
     setStatus("Could not open or sync the workspace. Check the local connection setup, then retry; existing edits have been kept.");
   } finally {
@@ -534,6 +543,21 @@ async function handleWorkspaceDeepLink(request) {
     document.body.removeAttribute("aria-busy");
     updateSourceStatus();
     startLiveSync();
+  }
+}
+
+function refreshSyncedAliases({ preserveSelection = false } = {}) {
+  const refreshed = getActiveWorkspace();
+  for (const alias of state.workspaces) {
+    if (alias.id === refreshed.id || alias.notesPath !== refreshed.notesPath) continue;
+    const identity = { id: alias.id, rootPath: alias.rootPath, view: alias.view };
+    if (preserveSelection) {
+      identity.workspaceName = alias.workspaceName;
+      identity.selectedPath = alias.selectedPath;
+      identity.selectedPaths = alias.selectedPaths;
+      identity.filter = alias.filter;
+    }
+    Object.assign(alias, refreshed, identity, { undoStack: [], redoStack: [], dirty: false });
   }
 }
 
@@ -1893,6 +1917,98 @@ function canLiveSyncWorkspace() {
   return !deepLinkBusy && isTauriApp() && state.source === "folder" && Boolean(state.notesPath);
 }
 
+// The network check leaves the editor fully interactive. The short disk commit
+// is gated separately because the active workspace or draft can change in flight.
+function readyForUpkeep() {
+  return canLiveSyncWorkspace() && !document.hidden && !state.graphProjectLauncherOpen &&
+    !state.activeInteraction && !state.armedRope && !graphPinch && !state.editorResizeDrag && !state.historyApplying &&
+    !state.annotationEditorState && !state.renamingWorkspaceId && !state.searchOpen &&
+    !isAnyDialogOpen() && els.graphCreatePopover.hidden && !isTextEntryTarget(document.activeElement) &&
+    !state.dirty && !state.saveTimer && !state.workspaces.some((w) => w.notesPath === state.notesPath && w.dirty) &&
+    !pendingUiOperations.size && !pendingNativeOperations.size &&
+    ![...failedNativeWrites].some((key) => JSON.parse(key)[1] === state.notesPath) &&
+    !dateWriteTailsByWorkspace.size && !pendingAnnotationChangesByWorkspace.size &&
+    !pendingAnnotationWritesByWorkspace.size;
+}
+
+async function checkWorkspaceUpkeep() {
+  if (upkeepChecking || upkeepApplying) return;
+  const notesPath = state.notesPath;
+  const epoch = upkeepEpoch;
+  const now = Date.now();
+  if (upkeepPending && (upkeepPending.notesPath !== notesPath || now >= upkeepPending.expires)) {
+    upkeepPending = null;
+  }
+  if (!upkeepPending && now < (upkeepNextCheck.get(notesPath) || 0)) return;
+  if (!readyForUpkeep()) return;
+  upkeepChecking = true;
+  try {
+    if (!upkeepPending) {
+      upkeepNextCheck.set(notesPath, now + 15 * 60_000);
+      const ticket = await underlyingNativeInvoke("prepare_workspace_upkeep", { notesPath });
+      if (!ticket || epoch !== upkeepEpoch || state.notesPath !== notesPath) return;
+      upkeepPending = { ticket, notesPath, expires: Date.now() + 4 * 60_000 };
+    }
+    if (!readyForUpkeep() || state.notesPath !== notesPath || epoch !== upkeepEpoch) return;
+    const { ticket } = upkeepPending;
+    upkeepPending = null;
+    upkeepApplying = applyWorkspaceUpkeep(notesPath, ticket);
+    await upkeepApplying;
+  } catch {
+    // Network, permission and transient lock failures retry on the next active check.
+    upkeepNextCheck.set(notesPath, Date.now() + 60_000);
+  } finally {
+    upkeepApplying = null;
+    upkeepChecking = false;
+  }
+}
+
+async function applyWorkspaceUpkeep(notesPath, ticket) {
+  deepLinkBusy = true;
+  stopLiveSync();
+  document.body.inert = true;
+  document.body.setAttribute("aria-busy", "true");
+  setEditorEditable(false);
+  try {
+    deepLinkImporting = true;
+    const result = await nativeInvoke("apply_workspace_upkeep", { notesPath, ticket });
+    deepLinkImporting = false;
+    if (!result) return;
+    if (result.reloadRequired || !result.workspace) {
+      invalidateSyncedWorkspace(result.rootPath, result.notesPath);
+      setStatus(result.warning || "Reopen the workspace to finish updating the graph.");
+      return;
+    }
+    const conflicts = result.conflicts?.length || 0;
+    const message = result.warning || (conflicts
+      ? `Workspace updated with ${conflicts} local conflict${conflicts === 1 ? "" : "s"}. Incoming copies are in .apex-sync-conflicts.`
+      : "Workspace updated");
+    if (result.updated || result.warning) {
+      const annotationId = state.selectedAnnotationId;
+      const tool = state.annotationTool;
+      const active = getActiveWorkspace();
+      const workspace = { ...result.workspace, rootPath: active.rootPath, workspaceName: active.workspaceName };
+      setNativeWorkspace(workspace, message, { reloadLayout: true, activeAlias: active });
+      state.annotationTool = tool;
+      if (state.annotations.items.some((item) => item.id === annotationId)) state.selectedAnnotationId = annotationId;
+      if (tool !== "select" || state.selectedAnnotationId) {
+        syncAnnotationControls();
+        renderGraph({ preserveView: true });
+      }
+      refreshSyncedAliases({ preserveSelection: true });
+    } else if (conflicts) {
+      setStatus(message);
+    }
+  } finally {
+    deepLinkImporting = false;
+    deepLinkBusy = false;
+    document.body.inert = false;
+    document.body.removeAttribute("aria-busy");
+    updateSourceStatus();
+    startLiveSync();
+  }
+}
+
 function startLiveSync() {
   stopLiveSync();
   if (!canLiveSyncWorkspace()) return;
@@ -1977,6 +2093,7 @@ async function checkLiveFolderUpdates() {
     }
     if (token === state.liveSyncToken && canLiveSyncWorkspace()) {
       scheduleLiveSync();
+      void checkWorkspaceUpkeep();
     }
   }
 }
@@ -2080,7 +2197,7 @@ function normalizeSelectionAfterNotesChanged() {
   }
 }
 
-function setNativeWorkspace(workspace, statusMessage, { previousRootPath, preserveHistory = false, reloadLayout = false } = {}) {
+function setNativeWorkspace(workspace, statusMessage, { previousRootPath, preserveHistory = false, reloadLayout = false, activeAlias = null } = {}) {
   editorHydrationEpoch += 1;
   prepareAnnotationTransition();
   saveActiveWorkspaceState();
@@ -2092,7 +2209,7 @@ function setNativeWorkspace(workspace, statusMessage, { previousRootPath, preser
 
   const rootPath = workspace.rootPath || "";
   const workspaceName = workspace.workspaceName || rootPath || "Folder";
-  const existing = state.workspaces.find((item) => item.rootPath === rootPath || (reloadLayout && item.notesPath === workspace.notesPath) || (
+  const existing = activeAlias || state.workspaces.find((item) => item.rootPath === rootPath || (reloadLayout && item.notesPath === workspace.notesPath) || (
     previousRootPath &&
     item.rootPath === previousRootPath
   ));

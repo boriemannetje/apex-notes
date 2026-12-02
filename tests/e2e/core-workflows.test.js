@@ -1724,6 +1724,27 @@ test("repeated warm sync links refresh the same workspace and disk layout each t
   await page.close();
 });
 
+test("automatic workspace refresh waits out an active edit and keeps the graph view", async () => {
+  const page = await newMockedTauriPage(dateWorkspace());
+  await page.goto(`${baseUrl}/index.html`, { waitUntil: "networkidle" });
+  await page.evaluate(() => { window.__apexTestState.holdUpkeep = true; });
+  await page.getByRole("button", { name: "Open project" }).click();
+  await page.waitForFunction(() => window.__apexTestState.releaseUpkeep, null, { timeout: 6000 });
+
+  await appendDateText(page, "\nWritten during the remote check");
+  await page.evaluate(() => window.__apexTestState.releaseUpkeep(1));
+  await page.waitForFunction(() => window.__apexTestState.workspace.notes[0].raw.includes("Written during the remote check"));
+  assert.equal(await page.evaluate(() => window.__apexTestState.calls.some((c) => c.command === "apply_workspace_upkeep")), false);
+  await page.locator("#zoomInButton").click();
+  const view = await page.locator(".graphCanvas").getAttribute("transform");
+  await page.waitForFunction(() => document.querySelector(".node[data-path='root.md']")?.transform.baseVal.consolidate().matrix.e === 240);
+  assert.equal(await page.locator(".graphCanvas").getAttribute("transform"), view);
+  assert.equal(await page.locator("#notePath").textContent(), "root.md");
+  assert.match(await page.locator(".cm-content").textContent(), /Written during the remote check/);
+  assert.equal(await page.evaluate(() => window.__apexTestState.calls.some((c) => c.command === "plugin:dialog|message")), false);
+  await page.close();
+});
+
 test("browser sync drains pending date and note saves and blocks edits during import", async () => {
   const page = await newMockedTauriPage(dateWorkspace());
   await page.goto(`${baseUrl}/index.html`, { waitUntil: "networkidle" });
@@ -1968,6 +1989,14 @@ async function newMockedTauriPage(workspace = sampleWorkspace(), options = {}) {
             return clone(seedDeepLinks);
           }
           if (command === "plugin:dialog|message") return state.confirmDeepLinks ? args.buttons.OkCancelCustom[0] : "Cancel";
+          if (command === "prepare_workspace_upkeep") {
+            if (!state.holdUpkeep) return null;
+            return new Promise((resolve) => { state.releaseUpkeep = resolve; });
+          }
+          if (command === "apply_workspace_upkeep") {
+            state.workspace.positions = { "root.md": { x: 240, y: 80 } };
+            return { workspace: clone(state.workspace), conflicts: [], updated: 1 };
+          }
           if (command === "sync_workspace") {
             if (state.holdSync) await new Promise((resolve) => { state.releaseSync = resolve; });
             if (state.syncError) throw new Error(state.syncError);
